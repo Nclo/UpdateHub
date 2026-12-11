@@ -1,0 +1,8 @@
+# 运行本体只用 Python 3.8+ 标准库，无需安装任何包。
+# 下面两个是可选项：
+
+# 原生窗口（不加也能跑，会自动退回 Edge 应用模式窗口）
+pywebview>=6.0
+
+# 打包成 exe 时需要（python build.py）
+pyinstaller>=6.0

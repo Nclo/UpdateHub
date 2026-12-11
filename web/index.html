@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UpdateHub - GitHub 软件更新管理</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Cpath d='M32 14v26m0 0l-9-9m9 9l9-9' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Crect x='16' y='44' width='32' height='6' rx='3' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="top">
+  <div class="logo"><div class="logo-mark">U</div>UpdateHub <span class="ver">v0.5</span></div>
+  <div class="tabs">
+    <div class="tab active" data-page="apps">📦 已安装软件</div>
+    <div class="tab" data-page="updates">🔄 检查更新 <span class="badge-count" id="tab-upd-count">0</span></div>
+    <div class="tab" data-page="downloads">⬇ 下载中心 <span class="badge-count" id="tab-dl-count">0</span></div>
+  </div>
+  <div class="spacer"></div>
+  <div class="daily"><span class="dot" id="daily-dot"></span><span id="daily-text">每日 09:00</span></div>
+  <button class="btn" id="btn-theme" title="切换主题">🌙</button>
+  <button class="btn" id="btn-settings">⚙ 设置</button>
+  <button class="btn primary" id="btn-check" title="先刷新本地 exe 版本，再查 GitHub 最新版">🔄 一键检查更新</button>
+</div>
+
+<div class="wrap">
+  <!-- 页面1：已安装软件 -->
+  <div id="page-apps">
+    <div class="toolbar">
+      <div class="search"><input id="q" placeholder="搜索名称 / 仓库 / 路径..."></div>
+      <div class="chips" id="groups"></div>
+      <div class="viewswitch" id="view-switch">
+        <button class="vs active" data-view="card" title="卡片视图">▦ 卡片</button>
+        <button class="vs" data-view="list" title="列表视图">☰ 列表</button>
+      </div>
+      <button class="btn sm" id="btn-add">+ 添加软件</button>
+      <button class="btn sm" id="btn-manage-groups">🏷 管理分组</button>
+      <button class="btn sm" id="btn-export">导出</button>
+      <button class="btn sm" id="btn-import">导入</button>
+    </div>
+    <div class="hint" id="hint">💡 双击卡片直接启动软件（鼠标悬浮有提示）；📁 打开安装目录；⋯ 进详情可改分组、换图标、看 Release 资产。右上角可切换卡片/列表视图。<button class="hint-x" id="hint-x" title="关闭提示">×</button></div>
+    <div class="grid" id="grid-apps"></div>
+    <div class="empty" id="empty-apps" style="display:none"><div class="icon">📦</div><div>没有匹配的软件</div></div>
+  </div>
+
+  <!-- 页面2：检查更新 -->
+  <div id="page-updates" style="display:none">
+    <div class="toolbar">
+      <div class="search"><input id="q2" placeholder="在有更新的软件中搜索..."></div>
+      <div class="chips" id="groups2"></div>
+      <div class="viewswitch" id="view-switch2">
+        <button class="vs active" data-view="card" title="卡片视图">▦ 卡片</button>
+        <button class="vs" data-view="list" title="列表视图">☰ 列表</button>
+      </div>
+    </div>
+    <div class="hint" id="hint2">🔄 只列出检测出有更新的软件。点击「⬇」按设置里的下载方式下载（默认内置），优先选便携 zip。</div>
+    <div class="grid" id="grid-updates"></div>
+    <div class="empty" id="empty-updates" style="display:none"><div class="icon">✅</div><div>暂无有更新的软件</div></div>
+  </div>
+
+  <!-- 页面3：下载中心 -->
+  <div id="page-downloads" style="display:none">
+    <div class="hint">⬇ 粘贴任意 GitHub 仓库地址，自动解析最新 Release 并下载。默认用内置下载器（不依赖 IDM），可在设置里改成 IDM。优先选打开即用的 zip 便携包，没有 zip 才回退安装版 exe/msi。</div>
+    <div class="dl-panel">
+      <div class="dl-title">GitHub 地址下载</div>
+      <div class="dl-row">
+        <input id="gh-url" placeholder="https://github.com/owner/repo 或 owner/repo">
+        <button class="btn" id="btn-resolve">解析</button>
+        <button class="btn primary" id="btn-gh-download">⬇ 下载到本地</button>
+      </div>
+      <div class="dl-preview" id="dl-preview"></div>
+      <div class="dl-save">
+        <div class="dir-line"><span>下载到：</span><b id="dl-dest">—</b>
+          <button class="btn xs" data-open-dir="download" title="打开下载目录">📁 打开目录</button></div>
+        <div class="dir-line"><span>安装到：</span><b id="dl-target">—</b>
+          <button class="btn xs" data-open-dir="install" title="打开安装目录">📁 打开目录</button></div>
+      </div>
+    </div>
+    <div class="tasks-box">
+      <div class="tasks-head"><span>下载任务</span><span class="muted" id="tasks-count">0</span></div>
+      <div class="tasks" id="tasks"></div>
+      <div class="empty sm" id="empty-tasks" style="display:none"><div class="icon">📥</div><div>还没有下载任务</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div class="mask" id="m-settings">
+  <div class="modal">
+    <div class="modal-head"><h2>⚙ 设置</h2><button class="x" data-close="m-settings">×</button></div>
+    <div class="modal-body">
+      <div class="divider">每日自动检查</div>
+      <div class="field"><label style="display:flex;align-items:center;gap:8px;color:var(--text)"><input type="checkbox" id="cfg-daily" style="width:auto"> 启用每日后台自动检查</label><div class="desc">程序后台每分钟检测一次，到达设定时间自动检查全部软件（每天一次）。</div></div>
+      <div class="field"><label>每日检查时间（HH:MM）</label><input id="cfg-time" placeholder="09:00"><div class="desc">例如 09:00。程序需在该时刻处于运行状态。</div></div>
+      <div class="divider">网络</div>
+      <div class="field"><label>代理地址</label><input id="cfg-proxy" placeholder="http://127.0.0.1:7897"><div class="desc">留空直连。本机推荐 7897。环境变量里的 3123 是死端口，别用。</div></div>
+      <div class="field">
+        <label>GitHub Token（可选，强烈建议填）</label>
+        <input id="cfg-token" type="password" placeholder="ghp_ 开头的一串字符，留空则不修改">
+        <div class="desc">匿名访问 GitHub 每小时只有 60 次请求，检查十几个软件就会耗尽，导致全部显示「API 额度用尽」。填 Token 后额度提升到 <b>5000 次/小时</b>。</div>
+        <details class="tok-help">
+          <summary>📖 怎么获取 Token（点开看步骤）</summary>
+          <ol>
+            <li>登录 GitHub，点右上角头像 → <b>Settings</b></li>
+            <li>左侧拉到最底 → <b>Developer settings</b></li>
+            <li><b>Personal access tokens</b> → <b>Tokens (classic)</b></li>
+            <li>右上角 <b>Generate new token</b> → <b>Generate new token (classic)</b></li>
+            <li>Note 随便填（如 UpdateHub）；Expiration 选 90 days 或 No expiration</li>
+            <li><b>Scopes 全部不用勾</b>（本工具只读公开仓库的 Release 信息）</li>
+            <li>拉到底点 <b>Generate token</b>，复制 <b>ghp_</b> 开头的那串（只显示一次）</li>
+            <li>粘贴到上面的输入框，点「保存」</li>
+          </ol>
+          <div class="tok-note">快速入口：<a href="https://github.com/settings/tokens/new" target="_blank">github.com/settings/tokens/new</a>　｜　Token 以 <code>ghp_</code> 或 <code>github_pat_</code> 开头，粘贴后这里只显示后 4 位，不会回显完整值。</div>
+        </details>
+      </div>
+      <div class="field"><label>并发检查数</label><input id="cfg-conc" type="number" min="1" max="8"><div class="desc">同时检查几个软件，1-8。</div></div>
+      <div class="divider">下载与安装</div>
+      <div class="field">
+        <label>下载位置（下载器存盘目录）</label>
+        <div class="dir-row">
+          <input id="cfg-dldir" placeholder="D:\Program Files\UpdateHub Downloads">
+          <button class="btn sm" data-open-dir="download" data-src="cfg-dldir" title="在资源管理器里打开这个目录">📁 打开目录</button>
+        </div>
+        <div class="desc">所有下载的文件先落到这里，装完可自行清理。目录不存在会自动创建。</div>
+      </div>
+      <div class="field">
+        <label>安装位置（zip 便携包解压目录）</label>
+        <div class="dir-row">
+          <input id="cfg-installdir" placeholder="D:\Program Files\UpdateHub Apps">
+          <button class="btn sm" data-open-dir="install" data-src="cfg-installdir" title="在资源管理器里打开这个目录">📁 打开目录</button>
+        </div>
+        <div class="desc">没记录本地路径的软件，zip 便携包解压到这里（按软件名建子目录）。已记录路径的软件仍装回原目录。</div>
+      </div>
+      <div class="field">
+        <label>下载方式</label>
+        <div class="opt-row">
+          <label class="opt"><input type="radio" name="dl-engine" id="cfg-dl-builtin" value="builtin">
+            <span>内置下载<em>程序自己下载，不依赖任何下载器（默认）</em></span></label>
+          <label class="opt"><input type="radio" name="dl-engine" id="cfg-dl-idm" value="idm">
+            <span>Internet Download Manager<em>需要本机已安装 IDM，多线程更快</em></span></label>
+        </div>
+        <div class="desc">选 IDM 但本机没装时，会自动回落到内置下载，不会卡住。</div>
+      </div>
+      <div class="field"><label style="display:flex;align-items:center;gap:8px;color:var(--text)"><input type="checkbox" id="cfg-autoinstall" style="width:auto"> 下载完成后自动安装</label><div class="desc">⚠ zip/7z 自动解压到安装位置；.exe/.msi 静默安装。开启后下载中心会显示下载与安装进度。</div></div>
+      <div class="field">
+        <label>安装成功后如何处理下载包</label>
+        <div class="opt-row">
+          <label class="opt"><input type="radio" name="pkg-policy" id="cfg-pkg-keep" value="keep">
+            <span>不删除<em>留在下载目录，方便回滚或重装（默认）</em></span></label>
+          <label class="opt"><input type="radio" name="pkg-policy" id="cfg-pkg-delete" value="delete">
+            <span>安装后立即删除<em>省磁盘；删除后不可恢复，需要时重新下载</em></span></label>
+        </div>
+        <div class="desc">只在安装成功后删除；安装失败会保留安装包，方便手动重试。</div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close="m-settings">取消</button><button class="btn primary" id="cfg-save">保存</button></div>
+  </div>
+</div>
+
+<!-- 添加 -->
+<div class="mask" id="m-add">
+  <div class="modal">
+    <div class="modal-head"><h2>+ 添加软件</h2><button class="x" data-close="m-add">×</button></div>
+    <div class="modal-body">
+      <div class="field"><label>软件名称</label><input id="add-name" placeholder="例如 MyTool"></div>
+      <div class="field"><label>GitHub 仓库</label><input id="add-repo" placeholder="owner/repo"></div>
+      <div class="field"><label>本地版本</label><input id="add-ver" placeholder="例如 1.2.3（留空则从 exe 读取）"></div>
+      <div class="field"><label>分组</label><input id="add-group" value="实用工具"></div>
+      <div class="field"><label>标签（逗号分隔）</label><input id="add-tags" placeholder="GUI, Rust"></div>
+      <div class="field"><label>本地路径</label><input id="add-path" placeholder="D:\Program Files\MyTool"></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close="m-add">取消</button><button class="btn primary" id="add-save">添加</button></div>
+  </div>
+</div>
+
+<!-- 分组管理 -->
+<div class="mask" id="m-groups">
+  <div class="modal">
+    <div class="modal-head"><h2>🏷 管理分组</h2><button class="x" data-close="m-groups">×</button></div>
+    <div class="modal-body">
+      <div class="field"><label>分组列表（每行一个）</label><textarea id="grp-text" rows="10"></textarea><div class="desc">修改后保存，软件卡片的分组下拉会同步更新。</div></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close="m-groups">取消</button><button class="btn primary" id="grp-save">保存分组</button></div>
+  </div>
+</div>
+
+<!-- 详情 -->
+<div class="mask" id="m-detail">
+  <div class="modal">
+    <div class="modal-head"><h2 id="d-title">详情</h2><button class="x" data-close="m-detail">×</button></div>
+    <div class="modal-body" id="d-body"></div>
+    <div class="modal-foot"><button class="btn" data-close="m-detail">关闭</button></div>
+  </div>
+</div>
+
+<!-- 导入 -->
+<div class="mask" id="m-import">
+  <div class="modal">
+    <div class="modal-head"><h2>导入清单</h2><button class="x" data-close="m-import">×</button></div>
+    <div class="modal-body"><div class="field"><label>粘贴 JSON（apps 数组）</label><textarea id="imp-text" rows="12"></textarea></div></div>
+    <div class="modal-foot"><button class="btn" data-close="m-import">取消</button><button class="btn primary" id="imp-save">导入</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- 底部：GitHub 额度提醒（额度用尽时出现） -->
+<div class="rl-banner" id="rl-banner" style="display:none">
+  <span class="rl-ico">⚠</span>
+  <span id="rl-text">GitHub API 额度已用尽</span>
+  <button class="btn sm primary" id="rl-go">去绑定 Token</button>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

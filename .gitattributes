@@ -1,0 +1,10 @@
+# 统一换行，避免跨平台差异
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF
+*.bat text eol=crlf
+
+# 二进制资源
+*.ico binary
+*.png binary
+*.jpg binary
