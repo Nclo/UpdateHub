@@ -111,7 +111,7 @@ def postprocess():
     # 启动脚本说明
     readme = out / "使用说明.txt"
     readme.write_text(
-        "UpdateHub v0.5\n"
+        "UpdateHub v0.6.1\n"
         "================\n"
         "1. 双击 UpdateHub.exe，直接弹出程序窗口（不是浏览器标签页）\n"
         "2. 三个标签页：已安装软件 / 检查更新 / 下载中心\n"
@@ -119,10 +119,11 @@ def postprocess():
         "4. 「一键检查更新」会先读本地 exe 版本再查 GitHub，手动升级过的软件不会再误报\n"
         "5. 设置里下载目录与安装目录分开；下载方式可选内置下载（默认，无需 IDM）或 IDM\n"
         "6. 自动安装时可选择安装成功后是否删掉下载的安装包\n"
-        "7. 关闭窗口即退出程序\n"
-        "8. data\\ 目录存放清单、配置、图标和日志，可备份迁移\n"
-        "9. 排查问题看 data\\window.log（启动窗口）和 data\\launch.log（启动软件）\n"
-        "10. 若窗口打不开（系统缺 WebView2），设置环境变量 UPDATEHUB_UI=edge 后再启动\n",
+        "7. 下载中心：任务可暂停/继续、删除、重新安装，也可一键清空已完成\n"
+        "8. 关闭窗口即退出程序\n"
+        "9. data\\ 目录存放清单、配置、图标和日志，可备份迁移\n"
+        "10. 排查问题看 data\\window.log（启动窗口）和 data\\launch.log（启动软件）\n"
+        "11. 若窗口打不开（系统缺 WebView2），设置环境变量 UPDATEHUB_UI=edge 后再启动\n",
         encoding="utf-8")
     print(f"[post] done -> {out}")
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-UpdateHub v0.5 - 本地 GitHub 软件更新管理器
+UpdateHub v0.6 - 本地 GitHub 软件更新管理器
 零依赖：Python 3.8+ 标准库。
 v0.2 新增：每日后台自动检查 / exe 版本读取 / IDM 一键下载安装 / GitHub 地址解析下载 / 默认安装目录 / 分组管理。
 v0.3 新增：紧凑卡片六列 / 双击启动 / 删除本地文件 / 额度横幅。
@@ -85,6 +85,11 @@ DEFAULT_CONFIG = {
 
 _lock = threading.Lock()
 _scheduler_stop = threading.Event()
+_tasks_lock = threading.RLock()      # 任务表的读-改-写必须整段加锁，否则并发下载会互相覆盖状态
+_install_lock = threading.Lock()     # 安装串行：解压/重索引要改 apps.json，并发会丢更新
+_idm_lock = threading.Lock()         # IDM 注册表开关不能并发切
+_ctrl_lock = threading.Lock()
+_ctrl = {}                           # task_id -> {"pause": Event, "cancel": Event}
 _last_ping = [time.time()]
 
 
@@ -207,7 +212,36 @@ except Exception as _e:      # 迁移失败不影响启动
 def load_state(): return load_json(STATE_FILE, {"last_daily": "", "last_check": ""})
 def save_state(s): save_json(STATE_FILE, s)
 def load_tasks(): return load_json(TASKS_FILE, [])
+
+
 def save_tasks(t): save_json(TASKS_FILE, t)
+
+
+def _tasks_tx(fn):
+    """原子地读-改-写任务表。fn(tasks) 里直接改列表即可。"""
+    with _tasks_lock:
+        tasks = load_tasks()
+        fn(tasks)
+        save_tasks(tasks)
+        return tasks
+
+
+def task_ctrl(task_id):
+    with _ctrl_lock:
+        c = _ctrl.get(task_id)
+        if c is None:
+            c = {"pause": threading.Event(), "cancel": threading.Event()}
+            _ctrl[task_id] = c
+        return c
+
+
+def task_ctrl_drop(task_id):
+    with _ctrl_lock:
+        _ctrl.pop(task_id, None)
+
+
+class Cancelled(Exception):
+    pass
 
 
 def load_groups():
@@ -359,6 +393,127 @@ def find_launch_exe(app, max_depth=3):
     # 名字匹配 > 层级浅 > 体积大
     cands.sort(key=lambda x: (-x[0], x[1], -x[2]))
     return cands[0][3]
+
+
+# ---------- 装完之后去哪找新程序 ----------
+def _name_keys(app):
+    """软件名归一化成几个可用于比对 exe 文件名的键。"""
+    n = (app.get("name") or "").lower().strip()
+    keys = {n, n.replace(" ", ""), n.replace("-", ""), n.replace("_", ""),
+            n.replace(" ", "").replace("-", "")}
+    return {k for k in keys if len(k) >= 3}
+
+
+def _walk_exes(root, max_depth=2):
+    """列出 root 下的 exe（跳过卸载/安装/更新类），返回 (路径, 小写名, 深度, 大小, mtime)。"""
+    out = []
+    try:
+        base = os.path.abspath(root)
+        for dirpath, dirnames, filenames in os.walk(base):
+            depth = dirpath[len(base):].count(os.sep)
+            if depth >= max_depth:
+                dirnames[:] = []
+            for f in filenames:
+                low = f.lower()
+                if not low.endswith(".exe"):
+                    continue
+                if any(k in low for k in _BAD_EXE):
+                    continue
+                full = os.path.join(dirpath, f)
+                try:
+                    st = os.stat(full)
+                except Exception:
+                    continue
+                if st.st_size < 20 * 1024:
+                    continue
+                out.append((full, low, depth, st.st_size, st.st_mtime))
+    except Exception:
+        pass
+    return out
+
+
+def app_search_roots(app, cfg=None):
+    """安装器可能落地的候选目录：[(路径, 是否必须文件名匹配)]。
+
+    NSIS/Inno/MSI 常自己决定装到哪（很多是 %LOCALAPPDATA%\\Programs\\xxx），
+    不能只在旧 local_path 里找，否则升级完还读到旧版本。
+    """
+    name = safe_dirname((app or {}).get("name"))
+    seen, roots = set(), []
+
+    def add(p, strict):
+        if not p:
+            return
+        p = os.path.abspath(p)
+        if p.lower() in seen or not os.path.isdir(p):
+            return
+        seen.add(p.lower())
+        roots.append((p, strict))
+
+    la = os.environ.get("LOCALAPPDATA") or ""
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    # 明确属于本软件的目录：不用强制名字匹配
+    add((app.get("local_path") or "").strip(), False)
+    add(install_target(app, cfg), False)
+    add(os.path.join(pf, name), False)
+    add(os.path.join(pf86, name), False)
+    add(os.path.join(la, "Programs", name), False)
+    add(os.path.join(la, name), False)
+    add(os.path.join(cfg_install_dir(cfg), name), False)
+    # 公共目录：只扫"子目录名跟软件名对得上"的，避免把别的软件认成它，也避免扫全盘
+    add(os.path.join(la, "Programs"), True)
+    add(cfg_install_dir(cfg), True)
+    add(pf, True)
+    add(pf86, True)
+    return roots
+
+
+def _shared_root_exes(root, keys, max_depth=2):
+    """在公共目录下只进"名字对得上"的子目录找 exe。"""
+    out = []
+    try:
+        for d in os.listdir(root):
+            p = os.path.join(root, d)
+            if not os.path.isdir(p):
+                continue
+            dn = d.lower().replace(" ", "").replace("-", "").replace("_", "")
+            if not any(k and (k in dn or dn in k) for k in keys):
+                continue
+            out += _walk_exes(p, max_depth)
+    except Exception:
+        pass
+    return out
+
+
+def search_installed_exe(app, cfg=None, since=0.0):
+    """在候选目录里找"装好的主程序"，返回 (exe, version)。
+
+    采用条件：版本比现有 local_version 新，或者在 since 之后被写入过（刚装完）。
+    都没有就返回空，避免把版本读回旧的。
+    """
+    cur = parse_version(app.get("local_version") or "")
+    keys = _name_keys(app)
+    best = None
+    for root, strict in app_search_roots(app, cfg):
+        found = _shared_root_exes(root, keys) if strict else _walk_exes(root, 2)
+        for full, low, depth, size, mt in found:
+            stem = low[:-4].replace(" ", "").replace("-", "").replace("_", "")
+            hit = 1 if any(k and (k in stem or stem in k) for k in keys) else 0
+            v = read_exe_version(full)
+            if not v:
+                continue
+            vt = parse_version(v) or ()
+            newer = 1 if (vt and (cur is None or vt > cur)) else 0
+            fresh = 1 if (since and mt >= since - 180) else 0
+            if not newer and not fresh:
+                continue
+            score = (newer, hit, fresh, vt, mt)
+            if best is None or score > best[0]:
+                best = (score, full, v)
+    if not best:
+        return "", ""
+    return best[1], best[2]
 
 
 def child_env():
@@ -632,15 +787,26 @@ def refresh_local_versions(apps):
     """就地刷新 local_version / exe_path，返回变动数量。
 
     读 GUI 主程序的版本；找不到 GUI 主程序时退回任意 exe 读版本，但不写 exe_path。
+    local_path 失效（目录被删/安装器换了位置）时，再到常见安装目录里认一次。
     """
     changed = 0
+    cfg = None
     for a in apps:
         lp = (a.get("local_path") or "").strip()
-        if not lp or not os.path.isdir(lp):
-            continue
-        gui = find_launch_exe(a)
-        exe = gui or find_main_exe(a)
-        if not exe or not os.path.isfile(exe):
+        gui = find_launch_exe(a) if (lp and os.path.isdir(lp)) else ""
+        exe = gui or (find_main_exe(a) if (lp and os.path.isdir(lp)) else "")
+        if not exe:
+            # 记录里的目录不对（或安装器装到别处了）：按软件名去常见位置找
+            if cfg is None:
+                cfg = load_config()
+            found, v2 = search_installed_exe(a, cfg)
+            if found:
+                a["local_path"] = os.path.dirname(found)
+                a["exe_path"] = found
+                if v2 and v2 != (a.get("local_version") or ""):
+                    a["local_version"] = v2
+                    a["version_source"] = "exe"
+                    changed += 1
             continue
         if gui:
             a["exe_path"] = gui
@@ -649,6 +815,19 @@ def refresh_local_versions(apps):
             a["local_version"] = v
             a["version_source"] = "exe"
             changed += 1
+        # 磁盘上这个还是旧的，但"看起来有更新"→ 可能安装器把新版装到别处了
+        # （NSIS/Inno 常自己选 %LOCALAPPDATA%\Programs\xxx），去常见目录再认一次
+        tag = a.get("latest_tag") or a.get("latest_version") or ""
+        if tag and is_newer(tag, a.get("local_version") or "") is True:
+            if cfg is None:
+                cfg = load_config()
+            alt, av = search_installed_exe(a, cfg)
+            if alt and parse_version(av or "") and parse_version(av) > (parse_version(a.get("local_version") or "") or ()):
+                a["local_path"] = os.path.dirname(alt)
+                a["exe_path"] = alt
+                a["local_version"] = av
+                a["version_source"] = "exe"
+                changed += 1
     return changed
 
 
@@ -983,7 +1162,7 @@ def readme_images(repo, config, timeout=25):
 
 def fetch_image(url, config, timeout=20, limit=3 * 1024 * 1024):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "UpdateHub/0.5",
+        req = urllib.request.Request(url, headers={"User-Agent": "UpdateHub/0.6",
                                                   "Accept": "image/*,*/*"})
         with make_opener(config.get("proxy", "")).open(req, timeout=timeout) as resp:
             data = resp.read(limit + 1)
@@ -1117,7 +1296,7 @@ def gh_get(url, config, timeout=20):
 
 
 def gh_text(url, config, accept="application/vnd.github.html+json", timeout=25):
-    headers = {"User-Agent": "UpdateHub/0.5", "Accept": accept,
+    headers = {"User-Agent": "UpdateHub/0.6", "Accept": accept,
                "X-GitHub-Api-Version": "2022-11-28"}
     if config.get("token"):
         headers["Authorization"] = f"Bearer {config['token']}"
@@ -1152,6 +1331,7 @@ _OTHER_PLATFORM = (
 _NOT_FOR_DEVICE = (
     "sha256sums", "checksums", "sha512sums", ".sha256", ".md5", ".asc", ".sig",
     ".zsync", "symbols", ".pdb", "signing-key",
+    ".yml", ".blockmap", "sourcemap",      # electron-builder 的元数据/源码映射
 )
 
 
@@ -1170,6 +1350,11 @@ def asset_matches_device(name):
     for k in _NOT_FOR_DEVICE:
         if k in n:
             return False
+    # 单独的 mac 标记要按词边界判断：Orca-1.4.304-mac.zip 这种不在 _OTHER_PLATFORM 里
+    if re.search(r"(^|[^a-z0-9])mac([^a-z0-9]|$)", n):
+        return False
+    if re.search(r"(^|[^a-z0-9])(win|windows)([^a-z0-9]|$)", n):
+        return True
     # 单独的 arm 标记要按词边界判断，否则 "charmap" 会被误杀
     if re.search(r"(^|[^a-z0-9])arm(64|v7|v8)?([^a-z0-9]|$)", n):
         return False
@@ -1352,18 +1537,16 @@ def set_reg(name, value):
 
 
 def _task_patch(task_id, **kw):
-    """就地更新一条任务并落盘（进度类字段靠它推给前端）。"""
+    """就地更新一条任务并落盘（进度类字段靠它推给前端）。整段加锁，避免并发覆盖。"""
     if not task_id:
         return
     try:
-        tasks = load_tasks()
-        hit = False
-        for t in tasks:
-            if t.get("id") == task_id:
-                t.update(kw)
-                hit = True
-        if hit:
-            save_tasks(tasks)
+        def _apply(tasks):
+            for t in tasks:
+                if t.get("id") == task_id:
+                    t.update(kw)
+                    return
+        _tasks_tx(_apply)
     except Exception as e:
         print(f"[warn] task patch: {e}")
 
@@ -1383,10 +1566,19 @@ def human_size(n):
 
 
 def idm_download(url, dest_dir, filename):
-    """走 IDM 后台下载。临时关闭开始下载弹窗，完成后恢复。"""
+    """走 IDM 后台下载。临时关闭开始下载弹窗，完成后恢复。
+
+    并发投递多条时注册表开关会互相打架（一条恢复成 1，后面那条就弹窗卡住），
+    所以整段串行。
+    """
     if not os.path.isfile(IDM):
         return False, "IDM 未安装"
     os.makedirs(dest_dir, exist_ok=True)
+    with _idm_lock:
+        return _idm_add(url, dest_dir, filename)
+
+
+def _idm_add(url, dest_dir, filename):
     old = get_reg("StartDlgShowing", None)
     if old is not None and int(old) != 0:
         set_reg("StartDlgShowing", 0)
@@ -1404,14 +1596,25 @@ def idm_download(url, dest_dir, filename):
 
 
 def watch_download(task_id, dest, filename, app_id=None, auto_install=False):
-    """IDM 拿不到进度，只能轮询文件大小是否稳定来判断完成。"""
+    try:
+        _watch_idm(task_id, dest, filename, app_id, auto_install)
+    finally:
+        task_ctrl_drop(task_id)
+
+
+def _watch_idm(task_id, dest, filename, app_id=None, auto_install=False):
+    """IDM 拿不到进度，只能轮询文件大小是否稳定来判断完成。IDM 模式不支持暂停。"""
     target = os.path.join(dest, filename)
+    ctrl = task_ctrl(task_id)
     deadline = time.time() + 30 * 60
     last_size = -1
     stable = 0
     _task_patch(task_id, stage="IDM 下载中", engine="idm")
     while time.time() < deadline and not _scheduler_stop.is_set():
         time.sleep(2)
+        if ctrl["cancel"].is_set():
+            _task_patch(task_id, status="cancelled", stage="已取消", speed=0)
+            return
         try:
             size = os.path.getsize(target) if os.path.isfile(target) else 0
         except Exception:
@@ -1425,29 +1628,32 @@ def watch_download(task_id, dest, filename, app_id=None, auto_install=False):
                             percent=100, file=target,
                             finished_at=time.strftime("%Y-%m-%d %H:%M:%S"))
                 if auto_install:
-                    do_install(target, app_id, task_id)
+                    _run_install(target, app_id, task_id)
                 return
         else:
             stable = 0
         last_size = size
-    tasks = load_tasks()
-    for t in tasks:
-        if t["id"] == task_id and t["status"] == "downloading":
-            t["status"] = "timeout"
-            t["stage"] = "下载超时"
-    save_tasks(tasks)
+    _task_patch(task_id, status="timeout", stage="下载超时")
+
+
+def _run_install(path, app_id, task_id):
+    """安装串行执行：解压与重索引都要写 apps.json，并发会互相覆盖丢更新。"""
+    with _install_lock:
+        do_install(path, app_id, task_id)
 
 
 def builtin_download(task_id, url, dest_dir, filename, cfg, app_id=None, auto_install=False):
-    """内置下载：本程序自己流式下载，边下边报进度。不依赖任何外部下载器。"""
+    """内置下载：本程序自己流式下载，边下边报进度。支持暂停 / 继续 / 取消。"""
     final = os.path.join(dest_dir, filename)
     part = final + ".part"
+    ctrl = task_ctrl(task_id)
     total = 0
     got = 0
+    paused = False
     try:
         os.makedirs(dest_dir, exist_ok=True)
         _task_patch(task_id, stage="连接中", engine="builtin")
-        req = urllib.request.Request(url, headers={"User-Agent": "UpdateHub/0.5",
+        req = urllib.request.Request(url, headers={"User-Agent": "UpdateHub/0.6",
                                                   "Accept": "*/*"})
         with make_opener(cfg.get("proxy", "")).open(req, timeout=60) as resp:
             try:
@@ -1455,7 +1661,7 @@ def builtin_download(task_id, url, dest_dir, filename, cfg, app_id=None, auto_in
             except Exception:
                 total = 0
             _task_patch(task_id, total=total, stage="下载中",
-                        message=f"0 B" + (f" / {human_size(total)}" if total else ""))
+                        message="0 B" + (f" / {human_size(total)}" if total else ""))
             last_save = 0.0
             win_bytes = 0
             win_t = time.time()
@@ -1464,6 +1670,17 @@ def builtin_download(task_id, url, dest_dir, filename, cfg, app_id=None, auto_in
                 while True:
                     if _scheduler_stop.is_set():
                         raise RuntimeError("程序正在退出")
+                    if ctrl["cancel"].is_set():
+                        raise Cancelled()
+                    if ctrl["pause"].is_set():
+                        if not paused:
+                            paused = True
+                            _task_patch(task_id, status="paused", stage="已暂停", speed=0)
+                        time.sleep(0.25)
+                        continue
+                    if paused:
+                        paused = False
+                        _task_patch(task_id, status="downloading", stage="下载中")
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -1486,7 +1703,14 @@ def builtin_download(task_id, url, dest_dir, filename, cfg, app_id=None, auto_in
                     speed=0, stage="下载完成", message=human_size(os.path.getsize(final)),
                     file=final, finished_at=time.strftime("%Y-%m-%d %H:%M:%S"))
         if auto_install:
-            do_install(final, app_id, task_id)
+            _run_install(final, app_id, task_id)
+    except Cancelled:
+        try:
+            if os.path.isfile(part):
+                os.remove(part)
+        except Exception:
+            pass
+        _task_patch(task_id, status="cancelled", stage="已取消", speed=0)
     except Exception as e:
         try:
             if os.path.isfile(part):
@@ -1496,6 +1720,8 @@ def builtin_download(task_id, url, dest_dir, filename, cfg, app_id=None, auto_in
         _task_patch(task_id, status="error", stage="下载失败", speed=0, percent=None,
                     error=f"{type(e).__name__}: {e}"[:300])
         print(f"[dl] builtin failed: {e}")
+    finally:
+        task_ctrl_drop(task_id)
 
 
 def safe_dirname(name):
@@ -1515,8 +1741,13 @@ def _zip_extract_flat(zip_path, dest, on_progress=None):
         tops = {n.split("/")[0] for n in names}
         single = len(tops) == 1 and all("/" in n for n in names)
         total = len(infos) or 1
+        bad = []
         for k, info in enumerate(infos, 1):
-            z.extract(info, dest)
+            try:
+                z.extract(info, dest)
+            except Exception as e:
+                # 单个文件冲突（同名的目录/占用）不该让整包安装失败
+                bad.append(f"{info.filename}: {e}")
             if on_progress and (k % 10 == 0 or k == total):
                 on_progress(k, total)
         if single:
@@ -1532,6 +1763,7 @@ def _zip_extract_flat(zip_path, dest, on_progress=None):
                         os.remove(tgt)
                     shutil.move(src, tgt)
                 shutil.rmtree(inner, ignore_errors=True)
+        return bad
 
 
 def install_target(app, cfg=None):
@@ -1555,10 +1787,48 @@ def _wait_proc(proc, task_id, limit=1800):
         time.sleep(2)
 
 
+def _reindex_after_install(app_id, since_ts=0.0, dest=None):
+    """装完之后重新登记 exe / 版本 / 图标 / 状态，返回一行说明写进日志。
+
+    dest 给定时按解压目录找（zip/7z）；否则按"安装器可能落地的目录"找（exe/msi）。
+    """
+    apps = load_apps()
+    app = next((a for a in apps if a.get("id") == app_id), None)
+    if app is None:
+        return "app not found"
+    cfg = load_config()
+    if dest:
+        app["local_path"] = dest
+    exe, v = "", ""
+    if not dest:
+        exe, v = search_installed_exe(app, cfg, since=since_ts)
+    if not exe:
+        exe = find_launch_exe(app) or find_main_exe(app)
+        v = read_exe_version(exe) if exe else ""
+    if exe:
+        if not dest:
+            app["local_path"] = os.path.dirname(exe)
+        app["exe_path"] = exe
+        if v:
+            app["local_version"] = v
+            app["version_source"] = "exe"
+        if not app.get("icon_custom") and not icon_file(app_id):
+            ICON_DIR.mkdir(exist_ok=True)
+            if extract_icon_png(exe, str(ICON_DIR / f"{app_id}.png")):
+                app["has_icon"] = True
+                app["icon_source"] = "exe"
+    if app.get("latest_version") or app.get("latest_tag"):
+        app["status"] = decide_status(app)
+    save_apps(apps)
+    return (f"reindex exe={exe or '-'} ver={v or '-'} "
+            f"path={app.get('local_path') or '-'} status={app.get('status') or '-'}")
+
+
 def do_install(path, app_id, task_id):
     """下载完成后安装：zip/7z 解压到安装位置，exe/msi 走静默安装。全程报进度。"""
     ext = os.path.splitext(path)[1].lower()
     log = []
+    t_start = time.time()
     _task_patch(task_id, status="installing", stage="准备安装", install_percent=0)
     try:
         if ext == ".msi":
@@ -1583,9 +1853,11 @@ def do_install(path, app_id, task_id):
             os.makedirs(dest, exist_ok=True)
             _task_patch(task_id, stage="解压中", install_percent=0, install_target=dest)
             if ext == ".zip":
-                _zip_extract_flat(path, dest, on_progress=lambda d, t: _task_patch(
+                bad = _zip_extract_flat(path, dest, on_progress=lambda d, t: _task_patch(
                     task_id, stage=f"解压 {d}/{t} 个文件",
                     install_percent=round(d * 100.0 / max(1, t), 1)))
+                if bad:
+                    log.append(f"跳过 {len(bad)} 个冲突文件（例：{bad[0][:80]}）")
             else:
                 exe7z = r"C://Program Files//7-Zip//7z.exe"
                 if not os.path.isfile(exe7z):
@@ -1596,32 +1868,18 @@ def do_install(path, app_id, task_id):
             log.append(f"extract -> {dest}")
             _task_patch(task_id, stage="重新索引程序与版本", install_percent=100)
             try:
-                apps2 = load_apps()
-                for a in apps2:
-                    if a.get("id") != app_id:
-                        continue
-                    a["local_path"] = dest
-                    exe = find_launch_exe(a)
-                    v = ""
-                    if exe:
-                        a["exe_path"] = exe
-                        v = read_exe_version(exe)
-                        if v:
-                            a["local_version"] = v
-                            a["version_source"] = "exe"
-                        if not a.get("icon_custom") and not icon_file(app_id):
-                            ICON_DIR.mkdir(exist_ok=True)
-                            if extract_icon_png(exe, str(ICON_DIR / f"{app_id}.png")):
-                                a["has_icon"] = True
-                                a["icon_source"] = "exe"
-                    if a.get("latest_version"):
-                        a["status"] = decide_status(a)
-                save_apps(apps2)
-                log.append(f"reindex exe={exe or '-'} ver={v if exe else '-'}")
+                log.append(_reindex_after_install(app_id, t_start, dest=dest))
             except Exception as e:
                 log.append(f"reindex failed: {e}")
         else:
             raise RuntimeError("不支持的安装包类型：" + ext)
+        # exe/msi 是安装器自己决定落地目录的，装完必须再到常见目录里认一次
+        if ext in (".exe", ".msi"):
+            _task_patch(task_id, stage="重新索引程序与版本", install_percent=100)
+            try:
+                log.append(_reindex_after_install(app_id, t_start))
+            except Exception as e:
+                log.append(f"reindex failed: {e}")
         # 安装包清理策略：只装成功才删，失败要留着给人手动重试
         deleted = False
         try:
@@ -1658,9 +1916,8 @@ def queue_download(url, filename, dest_dir, app_id=None, auto_install=False):
         "percent": 0, "speed": 0, "message": "",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    tasks = load_tasks()
-    tasks.insert(0, task)
-    save_tasks(tasks)
+    _tasks_tx(lambda ts: ts.insert(0, task))
+    task_ctrl(task["id"])                      # 先建控制位，暂停/取消才不会丢
     do_auto = bool(auto_install and cfg.get("auto_install", False))
 
     if engine == "idm":
@@ -1684,6 +1941,13 @@ def queue_download(url, filename, dest_dir, app_id=None, auto_install=False):
     return {"ok": True, "task": task, "message": "已开始内置下载"}
 
 
+def requeue_task(task):
+    """按已保存的任务信息重新下载（安装包被删掉后"重新下载"用）。"""
+    return queue_download(task.get("url") or "", task.get("filename") or "",
+                          task.get("dest") or cfg_download_dir(),
+                          task.get("app_id") or "", True)
+
+
 # ---------- 每日定时检查 ----------
 def daily_worker():
     print("[scheduler] daily worker started")
@@ -1704,7 +1968,7 @@ def daily_worker():
 
 # ---------- HTTP ----------
 class Handler(BaseHTTPRequestHandler):
-    server_version = "UpdateHub/0.5"
+    server_version = "UpdateHub/0.6"
 
     def log_message(self, fmt, *args):
         print(f"[{self.log_date_time_string()}] {fmt % args}")
@@ -1743,7 +2007,7 @@ class Handler(BaseHTTPRequestHandler):
             # 用 load_groups()：保存列表 + 清单里出现过的分组，避免 groups.json 缺失时下拉框是空的
             self._send(200, {"groups": load_groups()})
         elif path == "/api/export": self._send(200, {"apps": load_apps(), "exported_at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        elif path == "/api/health": self._send(200, {"ok": True, "version": "0.5"})
+        elif path == "/api/health": self._send(200, {"ok": True, "version": "0.6.1"})
         elif path == "/api/ping":
             _last_ping[0] = time.time()
             self._send(200, {"ok": True})
@@ -1785,6 +2049,73 @@ class Handler(BaseHTTPRequestHandler):
             app.setdefault("tags", []); app.setdefault("local_version", "")
             app.setdefault("owner_repo", ""); app.setdefault("local_path", "")
             apps.append(app); save_apps(apps); self._send(200, {"ok": True, "app": app})
+        elif path == "/api/task-pause":
+            tid = str(body.get("id") or "")
+            t = next((x for x in load_tasks() if x.get("id") == tid), None)
+            if not t:
+                self._send(404, {"ok": False, "message": "任务不存在"}); return
+            if (t.get("engine") or "builtin") == "idm":
+                self._send(200, {"ok": False, "message": "IDM 下载不支持暂停，可以删除后用内置下载重下"}); return
+            if t.get("status") != "downloading":
+                self._send(200, {"ok": False, "message": "当前状态不能暂停"}); return
+            task_ctrl(tid)["pause"].set()
+            _task_patch(tid, stage="正在暂停")
+            self._send(200, {"ok": True, "message": "已暂停"})
+        elif path == "/api/task-resume":
+            tid = str(body.get("id") or "")
+            t = next((x for x in load_tasks() if x.get("id") == tid), None)
+            if not t:
+                self._send(404, {"ok": False, "message": "任务不存在"}); return
+            if (t.get("engine") or "builtin") == "idm":
+                self._send(200, {"ok": False, "message": "IDM 下载不支持暂停/继续"}); return
+            ctrl = task_ctrl(tid)
+            ctrl["pause"].clear()
+            if t.get("status") == "paused":
+                _task_patch(tid, status="downloading", stage="继续下载")
+            self._send(200, {"ok": True, "message": "已继续"})
+        elif path == "/api/task-cancel":
+            """删除一条任务：下载中就先取消（未完成的 .part 会被清掉），已完成只删记录。"""
+            tid = str(body.get("id") or "")
+            t = next((x for x in load_tasks() if x.get("id") == tid), None)
+            if t and t.get("status") in ("downloading", "paused"):
+                task_ctrl(tid)["cancel"].set()
+
+            def _rm(ts):
+                ts[:] = [x for x in ts if x.get("id") != tid]
+            _tasks_tx(_rm)
+            self._send(200, {"ok": True, "message": "已删除记录"})
+        elif path == "/api/tasks-clear":
+            keep = {"downloading", "installing", "paused"}
+            before = len(load_tasks())
+
+            def _clr(ts):
+                ts[:] = [x for x in ts if x.get("status") in keep]
+            _tasks_tx(_clr)
+            left = len(load_tasks())
+            self._send(200, {"ok": True, "removed": before - left, "tasks": load_tasks(),
+                             "message": f"清空 {before - left} 条，进行中的保留"})
+        elif path == "/api/task-install":
+            """重新安装：安装包还在就直接再装一次，已被删掉就重新下载。"""
+            tid = str(body.get("id") or "")
+            t = next((x for x in load_tasks() if x.get("id") == tid), None)
+            if not t:
+                self._send(404, {"ok": False, "message": "任务不存在"}); return
+            if t.get("status") in ("downloading", "installing", "paused"):
+                self._send(200, {"ok": False, "message": "这个任务还在进行中"}); return
+            f = t.get("file") or os.path.join(t.get("dest") or "", t.get("filename") or "")
+            if f and os.path.isfile(f):
+                _task_patch(tid, status="installing", stage="重新安装", install_percent=0,
+                            package_deleted=False)
+                threading.Thread(target=_run_install,
+                                 args=(f, t.get("app_id") or "", tid), daemon=True).start()
+                self._send(200, {"ok": True, "message": "已开始重新安装"})
+            else:
+                def _rm(ts):
+                    ts[:] = [x for x in ts if x.get("id") != tid]
+                _tasks_tx(_rm)
+                r = requeue_task(t)
+                r["message"] = "安装包已不在，已重新加入下载"
+                self._send(200, r)
         elif path == "/api/check":
             apps, stat = check_many(load_apps(), cfg, body.get("ids") or None)
             self._send(200, {"ok": True, "apps": apps, **stat})

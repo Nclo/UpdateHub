@@ -1,4 +1,4 @@
-/* UpdateHub v0.5 - frontend */
+/* UpdateHub v0.6 - frontend */
 let APPS = [], CFG = {}, TASKS = [], GROUPS = [];
 let PAGE = 'apps', QUERY = '', QUERY2 = '', GROUP = '全部', GROUP2 = '全部';
 let VIEW = localStorage.getItem('uh_view') || 'card';
@@ -71,10 +71,27 @@ const fmtB = n => {
   return n.toFixed(1) + ' ' + u[i];
 };
 
+function taskActions(t){
+  const st=t.status||'', eng=t.engine||'builtin';
+  const busy = ['downloading','paused','installing'].includes(st);
+  const out=[];
+  if(st==='downloading' && eng!=='idm')
+    out.push(`<button class="ico" data-tact="pause" data-id="${t.id}" title="暂停下载">⏸</button>`);
+  if(st==='paused')
+    out.push(`<button class="ico" data-tact="resume" data-id="${t.id}" title="继续下载">▶</button>`);
+  if(!busy){
+    const hasPkg = !t.package_deleted;
+    out.push(`<button class="ico" data-tact="install" data-id="${t.id}" title="${hasPkg?'用这个安装包重新安装':'安装包已删除，重新下载'}">${hasPkg?'🔁':'⬇'}</button>`);
+  }
+  out.push(`<button class="ico del" data-tact="del" data-id="${t.id}" title="删除这条记录">✕</button>`);
+  return out.join('');
+}
+
 function renderTasks(){
-  const active = TASKS.filter(t=>['downloading','installing'].includes(t.status)).length;
+  // 角标只统计"正在下载"的数量
+  const dl = TASKS.filter(t=>t.status==='downloading').length;
   const cnt=$('tab-dl-count');
-  if(cnt){ cnt.textContent = active || TASKS.length; cnt.style.display = TASKS.length?'inline-block':'none'; }
+  if(cnt){ cnt.textContent = dl; cnt.style.display = dl?'inline-block':'none'; }
   const tc=$('tasks-count'); if(tc) tc.textContent = TASKS.length ? `共 ${TASKS.length} 个` : '';
   const empty=$('empty-tasks'); if(empty) empty.style.display = TASKS.length?'none':'block';
   const host=$('tasks'); if(!host) return;
@@ -98,8 +115,27 @@ function renderTasks(){
         ${t.package_deleted?'<div class="t-note">安装包已按设置删除</div>':''}
         ${t.error?`<div class="t-err">${esc(t.error)}</div>`:''}
       </div>
+      <div class="t-acts">${taskActions(t)}</div>
     </div>`;
   }).join('');
+  host.querySelectorAll('[data-tact]').forEach(el=>{
+    el.onclick=async e=>{
+      e.stopPropagation();
+      const act=el.dataset.tact, id=el.dataset.id;
+      const url={pause:'/api/task-pause',resume:'/api/task-resume',install:'/api/task-install',del:'/api/task-cancel'}[act];
+      if(act==='del' && !confirm('删除这条下载记录？\n（不会删除已经下载的文件）')) return;
+      try{
+        const r=await post(url,{id});
+        if(!r.ok) toast(r.message||'操作失败');
+        else { toast(r.message||'已处理'); if(act==='install'||act==='del') setTimeout(pollTasks,600); }
+        await refreshTasks();
+      }catch(err){ toast('失败：'+err.message); }
+    };
+  });
+}
+
+async function refreshTasks(){
+  const d=await api('/api/tasks'); TASKS=d.tasks||[]; renderTasks();
 }
 
 function filteredApps(){
@@ -521,6 +557,14 @@ document.addEventListener('DOMContentLoaded',async()=>{
     if(d.ok){TASKS.unshift(d.task);renderTasks();toast('已开始'+(d.task&&d.task.engine==='idm'?' IDM':'内置')+'下载');setTimeout(pollTasks,800);}else toast('失败：'+d.error);
   };
 
+  const clr=$('btn-clear-tasks');
+  if(clr) clr.onclick=async()=>{
+    if(!confirm('清空下载列表？\n进行中的任务会保留，已下载的安装包文件不会被删除。')) return;
+    try{
+      const r=await post('/api/tasks-clear',{});
+      toast(r.message||'已清空'); await refreshTasks();
+    }catch(e){ toast('失败：'+e.message); }
+  };
   const rlgo=$('rl-go'); if(rlgo) rlgo.onclick=()=>$('btn-settings').click();
   document.querySelectorAll('[data-close]').forEach(el=>el.onclick=()=>closeM(el.dataset.close));
   document.querySelectorAll('.mask').forEach(m=>m.onclick=e=>{if(e.target===m)m.classList.remove('show');});
